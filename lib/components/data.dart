@@ -1,8 +1,3 @@
-// ============================================================================
-// data.dart
-// ============================================================================
-
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -13,12 +8,27 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 class ApiConfig {
-  static const String baseUrl = String.fromEnvironment(
+  static const String _rawBaseUrl = String.fromEnvironment(
     'API_BASE_URL',
-    defaultValue: 'https://graveguard-6f71c53d057c.herokuapp.com/',
+    defaultValue: 'https://graveguard-6f71c53d057c.herokuapp.com',
   );
+
+  static String get baseUrl => _rawBaseUrl.replaceAll(RegExp(r'/+$'), '');
+
   static const Duration timeout = Duration(seconds: 15);
   static const Duration pingTimeout = Duration(seconds: 4);
+
+  static Uri api(String path) {
+    final clean = path.startsWith('/') ? path : '/$path';
+    return Uri.parse('$baseUrl$clean').replace(
+      queryParameters: {'_': DateTime.now().millisecondsSinceEpoch.toString()},
+    );
+  }
+
+  static const Map<String, String> headers = {
+    'Accept': 'application/json',
+    'Cache-Control': 'no-cache',
+  };
 }
 
 enum MemorialIcon { cross, bird }
@@ -40,7 +50,6 @@ class MemorialRecord {
   final NicheStatus status;
   final String? notes;
   final int? leaseYears;
-
   final String? leaseStatus;
   final String? key;
 
@@ -225,18 +234,21 @@ class MemorialRepository {
 
   static Future<({bool reachable, String? version})> checkServer() async {
     try {
-      final res = await http.get(
-        Uri.parse('${ApiConfig.baseUrl}/api/memorials/version/'),
-        headers: {'Accept': 'application/json'},
-      ).timeout(ApiConfig.pingTimeout);
+      final res = await http
+          .get(ApiConfig.api('/api/memorials/version/'),
+              headers: ApiConfig.headers)
+          .timeout(ApiConfig.pingTimeout);
 
       String? v;
       if (res.statusCode == 200) {
         final body = jsonDecode(utf8.decode(res.bodyBytes));
         if (body is Map) v = body['version']?.toString();
+      } else if (kDebugMode) {
+        debugPrint('SYNC version endpoint returned ${res.statusCode}');
       }
       return (reachable: true, version: v);
-    } catch (_) {
+    } catch (e) {
+      if (kDebugMode) debugPrint('SYNC server not reachable: $e');
       return (reachable: false, version: null);
     }
   }
@@ -268,10 +280,9 @@ class MemorialRepository {
     try {
       final dataVersion = serverVersion ?? (await checkServer()).version;
 
-      final res = await http.get(
-        Uri.parse('${ApiConfig.baseUrl}/api/memorials/'),
-        headers: {'Accept': 'application/json'},
-      ).timeout(ApiConfig.timeout);
+      final res = await http
+          .get(ApiConfig.api('/api/memorials/'), headers: ApiConfig.headers)
+          .timeout(ApiConfig.timeout);
 
       if (res.statusCode != 200) {
         throw HttpException('Server returned ${res.statusCode}');
@@ -285,6 +296,10 @@ class MemorialRepository {
       _records = _parse(raw);
       localVersion = dataVersion;
       lastSynced.value = DateTime.now();
+
+      if (kDebugMode) {
+        debugPrint('SYNC loaded ${_records.length} records, version=$dataVersion');
+      }
 
       try {
         await _OfflineStore.save(dataVersion, raw);
@@ -312,3 +327,303 @@ class MemorialRepository {
 MemorialRecord getMemorialRecord(int cluster, int column, int row) =>
     MemorialRepository.byKey(memorialKey(cluster, column, row)) ??
     MemorialRecord.vacant;
+
+// ============================================================================
+// REGISTRATION
+// ============================================================================
+
+class MemorialSearchHit {
+  final int id;
+  final String key;
+  final String name;
+  final int cluster;
+  final int column;
+  final int row;
+  final String? birthDate;
+  final String? deathDate;
+  final String? leaseStatus;
+
+  const MemorialSearchHit({
+    required this.id,
+    required this.key,
+    required this.name,
+    required this.cluster,
+    required this.column,
+    required this.row,
+    this.birthDate,
+    this.deathDate,
+    this.leaseStatus,
+  });
+
+  factory MemorialSearchHit.fromJson(Map<String, dynamic> j) {
+    return MemorialSearchHit(
+      id: _asInt(j['id']) ?? 0,
+      key: _clean(j['key']) ?? '',
+      name: _clean(j['name']) ?? '',
+      cluster: _asInt(j['cluster']) ?? 0,
+      column: _asInt(j['column']) ?? 0,
+      row: _asInt(j['row']) ?? 0,
+      birthDate: _clean(j['birth_date']),
+      deathDate: _clean(j['death_date']),
+      leaseStatus: _clean(j['lease_status']),
+    );
+  }
+}
+
+class RegistrationResult {
+  final bool ok;
+  final String? referenceNo;
+  final String? status;
+  final String? message;
+  final Map<String, dynamic>? errors;
+  final String? networkError;
+
+  const RegistrationResult({
+    required this.ok,
+    this.referenceNo,
+    this.status,
+    this.message,
+    this.errors,
+    this.networkError,
+  });
+
+  factory RegistrationResult.failure(String msg) =>
+      RegistrationResult(ok: false, networkError: msg);
+}
+
+class RegistrationStatus {
+  final String referenceNo;
+  final String status;
+  final String statusLabel;
+  final String purpose;
+  final String? reviewNote;
+  final DateTime? createdAt;
+
+  const RegistrationStatus({
+    required this.referenceNo,
+    required this.status,
+    required this.statusLabel,
+    required this.purpose,
+    this.reviewNote,
+    this.createdAt,
+  });
+
+  bool get isPending => status == 'pending';
+  bool get isApproved => status == 'approved';
+  bool get isRejected => status == 'rejected';
+  bool get isCancelled => status == 'cancelled';
+
+  factory RegistrationStatus.fromJson(Map<String, dynamic> j) {
+    return RegistrationStatus(
+      referenceNo: _clean(j['reference_no']) ?? '',
+      status: _clean(j['status']) ?? 'pending',
+      statusLabel: _clean(j['status_label']) ?? '',
+      purpose: _clean(j['purpose']) ?? '',
+      reviewNote: _clean(j['review_note']),
+      createdAt: DateTime.tryParse(_clean(j['created_at']) ?? ''),
+    );
+  }
+}
+
+class LoginResult {
+  final bool ok;
+  final String? code;
+  final String? message;
+  final String? referenceNo;
+  final String? reviewNote;
+  final Map<String, dynamic>? user;
+
+  const LoginResult({
+    required this.ok,
+    this.code,
+    this.message,
+    this.referenceNo,
+    this.reviewNote,
+    this.user,
+  });
+
+  bool get isPending => code == 'pending';
+  bool get isRejected => code == 'rejected';
+  bool get isCancelled => code == 'cancelled';
+  bool get isInvalidCreds => code == 'invalid_credentials';
+  bool get isNetwork => code == 'network';
+
+  String? get fullName => _clean(user?['full_name']);
+  String? get email => _clean(user?['email']);
+  String? get purpose => _clean(user?['purpose']);
+  bool get requiresKyc => user?['requires_kyc'] == true;
+}
+
+class RegistrationApi {
+  RegistrationApi._();
+
+  static Future<List<MemorialSearchHit>> searchMemorials(String query) async {
+    final q = query.trim();
+    if (q.length < 2) return const [];
+
+    try {
+      final uri = ApiConfig.api('/api/memorials/search/').replace(
+        queryParameters: {
+          'q': q,
+          '_': DateTime.now().millisecondsSinceEpoch.toString(),
+        },
+      );
+
+      final res = await http
+          .get(uri, headers: ApiConfig.headers)
+          .timeout(ApiConfig.pingTimeout);
+
+      if (res.statusCode != 200) return const [];
+
+      final body = jsonDecode(utf8.decode(res.bodyBytes));
+      final list = (body is Map ? body['results'] : null) as List? ?? const [];
+      return list
+          .whereType<Map>()
+          .map((m) => MemorialSearchHit.fromJson(m.cast<String, dynamic>()))
+          .toList();
+    } catch (e) {
+      if (kDebugMode) debugPrint('memorial search failed: $e');
+      return const [];
+    }
+  }
+
+  static Future<RegistrationResult> submit({
+    required Map<String, String> fields,
+    Map<String, File> files = const {},
+  }) async {
+    try {
+      final req = http.MultipartRequest(
+        'POST',
+        ApiConfig.api('/api/registration/'),
+      );
+      req.headers.addAll(ApiConfig.headers);
+      req.fields.addAll(fields);
+
+      for (final entry in files.entries) {
+        req.files.add(await http.MultipartFile.fromPath(
+          entry.key,
+          entry.value.path,
+        ));
+      }
+
+      final streamed = await req.send().timeout(ApiConfig.timeout);
+      final res = await http.Response.fromStream(streamed);
+      final body = _decodeJson(res.bodyBytes);
+
+      if (res.statusCode == 200 && body is Map && body['ok'] == true) {
+        return RegistrationResult(
+          ok: true,
+          referenceNo: body['reference_no']?.toString(),
+          status: body['status']?.toString(),
+          message: body['message']?.toString(),
+        );
+      }
+
+      if (res.statusCode == 400 && body is Map) {
+        return RegistrationResult(
+          ok: false,
+          message: body['error']?.toString(),
+          errors: (body['errors'] as Map?)?.cast<String, dynamic>(),
+        );
+      }
+
+      return RegistrationResult.failure('Server returned ${res.statusCode}.');
+    } on TimeoutException {
+      return RegistrationResult.failure(
+          'Connection timed out. Please try again.');
+    } on SocketException {
+      return RegistrationResult.failure('No internet connection.');
+    } catch (e) {
+      if (kDebugMode) debugPrint('submit registration failed: $e');
+      return RegistrationResult.failure('Could not submit registration.');
+    }
+  }
+
+  static Future<RegistrationStatus?> checkStatus(String referenceNo) async {
+    try {
+      final res = await http
+          .get(ApiConfig.api('/api/registration/$referenceNo/'),
+              headers: ApiConfig.headers)
+          .timeout(ApiConfig.timeout);
+
+      if (res.statusCode != 200) return null;
+
+      final body = _decodeJson(res.bodyBytes);
+      if (body is! Map<String, dynamic>) return null;
+      return RegistrationStatus.fromJson(body);
+    } catch (e) {
+      if (kDebugMode) debugPrint('checkStatus failed: $e');
+      return null;
+    }
+  }
+
+  static Future<LoginResult> login({
+    required String email,
+    required String password,
+  }) async {
+    try {
+      final res = await http
+          .post(
+            ApiConfig.api('/api/login/'),
+            headers: {
+              ...ApiConfig.headers,
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({'email': email, 'password': password}),
+          )
+          .timeout(ApiConfig.timeout);
+
+      final body = _decodeJson(res.bodyBytes);
+      if (body is! Map) {
+        return const LoginResult(
+          ok: false,
+          code: 'unknown',
+          message: 'Unexpected server response.',
+        );
+      }
+
+      if (res.statusCode == 200 && body['ok'] == true) {
+        return LoginResult(
+          ok: true,
+          user: (body['user'] as Map?)?.cast<String, dynamic>(),
+        );
+      }
+
+      return LoginResult(
+        ok: false,
+        code: body['code']?.toString(),
+        message: body['error']?.toString(),
+        referenceNo: body['reference_no']?.toString(),
+        reviewNote: body['review_note']?.toString(),
+        user: (body['user'] as Map?)?.cast<String, dynamic>(),
+      );
+    } on TimeoutException {
+      return const LoginResult(
+        ok: false,
+        code: 'network',
+        message: 'Connection timed out. Please try again.',
+      );
+    } on SocketException {
+      return const LoginResult(
+        ok: false,
+        code: 'network',
+        message: 'No internet connection.',
+      );
+    } catch (e) {
+      if (kDebugMode) debugPrint('login failed: $e');
+      return const LoginResult(
+        ok: false,
+        code: 'network',
+        message: 'Could not sign in. Please try again.',
+      );
+    }
+  }
+
+  static dynamic _decodeJson(List<int> bytes) {
+    try {
+      return jsonDecode(utf8.decode(bytes));
+    } catch (_) {
+      return null;
+    }
+  }
+}

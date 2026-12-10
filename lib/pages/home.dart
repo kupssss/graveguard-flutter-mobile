@@ -14,6 +14,7 @@ import 'history.dart';
 import 'grave_list.dart';
 import 'media.dart';
 import 'vacancy.dart';
+import 'login.dart';
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
@@ -68,11 +69,11 @@ class _HomePageState extends State<HomePage>
   ];
 
   static const List<String> _announcements = [
-    '🎄 Simbang Gabi masses begin Dec 16 at the Main Chapel, 5:00 AM. Families and visitors are welcome.',
-    '🕯️ Candlelight Remembrance for families — Dec 20, 5:30 PM at the North Grounds. Please bring your own candles.',
-    '🧹 Volunteer grounds cleanup — Dec 6, 8:00 AM at Cluster A. Gloves and bags will be provided.',
-    '🕰️ Extended visiting hours on Dec 24 and Dec 31: 6 AM – 8 PM. Gates will close promptly at closing time.',
-    '🗺️ Map updated: new columns registered in Cluster G. Tap MAP on the home screen to view the latest layout.',
+    'Simbang Gabi masses begin Dec 16 at the Main Chapel, 5:00 AM. Families and visitors are welcome.',
+    'Candlelight Remembrance for families: Dec 20, 5:30 PM at the North Grounds. Please bring your own candles.',
+    'Heritage Walking Tour: Dec 12, 9:00 AM at Gate 2. Open to all visitors.',
+    'Extended visiting hours on Dec 24 and Dec 31: 6 AM to 8 PM. Gates will close promptly at closing time.',
+    'Map updated: new columns registered in Cluster G. Tap MAP on the home screen to view the latest layout.',
   ];
 
   static const List<_Notable> _notables = [
@@ -187,6 +188,12 @@ class _HomePageState extends State<HomePage>
     ),
   ];
 
+  // Events that have not passed yet (today still counts).
+  List<_Event> get _upcoming {
+    final today = DateTime(_now.year, _now.month, _now.day);
+    return _events.where((e) => !e.date.isBefore(today)).toList();
+  }
+
   void _openMaps() {
     Navigator.of(context).push(
       MaterialPageRoute(builder: (_) => const MapsPage()),
@@ -196,6 +203,12 @@ class _HomePageState extends State<HomePage>
   void _openVacancy() {
     Navigator.of(context).push(
       MaterialPageRoute(builder: (_) => const VacancyPage()),
+    );
+  }
+
+  void _openLogin() {
+    Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const LoginPage()),
     );
   }
 
@@ -218,6 +231,7 @@ class _HomePageState extends State<HomePage>
   }
 
   void _showAllEvents() {
+    final events = _upcoming;
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -257,7 +271,7 @@ class _HomePageState extends State<HomePage>
                           Padding(
                             padding: const EdgeInsets.only(left: 12),
                             child: Text(
-                              '${_events.length} events scheduled',
+                              '${events.length} events scheduled',
                               style: const TextStyle(
                                 color: AppColors.textMuted,
                                 fontSize: 11.5,
@@ -276,13 +290,23 @@ class _HomePageState extends State<HomePage>
                 ),
               ),
               Expanded(
-                child: ListView.separated(
-                  controller: scrollController,
-                  padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
-                  itemCount: _events.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 10),
-                  itemBuilder: (_, i) => _EventTile(event: _events[i]),
-                ),
+                child: events.isEmpty
+                    ? const Center(
+                        child: Text(
+                          'No upcoming events right now.',
+                          style: TextStyle(
+                            color: AppColors.textMuted,
+                            fontSize: 13,
+                          ),
+                        ),
+                      )
+                    : ListView.separated(
+                        controller: scrollController,
+                        padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+                        itemCount: events.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 10),
+                        itemBuilder: (_, i) => _EventTile(event: events[i]),
+                      ),
               ),
             ],
           );
@@ -327,6 +351,7 @@ class _HomePageState extends State<HomePage>
                   child: Column(
                     children: [
                       _buildWelcomeCard(),
+                      _buildLoginStatement(),
                       _buildVacancyBanner(),
                       _buildSearchBar(),
                       _buildStatsRow(),
@@ -354,6 +379,31 @@ class _HomePageState extends State<HomePage>
       backgroundColor: AppColors.navy,
       foregroundColor: AppColors.white,
       elevation: 0,
+      actions: [
+        Padding(
+          padding: const EdgeInsets.only(right: 8),
+          child: TextButton.icon(
+            onPressed: _openLogin,
+            icon: const Icon(Icons.login_rounded, size: 18),
+            label: const Text(
+              'LOGIN',
+              style: TextStyle(
+                fontWeight: FontWeight.w800,
+                fontSize: 12,
+                letterSpacing: 1.2,
+              ),
+            ),
+            style: TextButton.styleFrom(
+              foregroundColor: AppColors.white,
+              backgroundColor: Colors.white.withOpacity(0.14),
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(20),
+              ),
+            ),
+          ),
+        ),
+      ],
       flexibleSpace: LayoutBuilder(
         builder: (context, constraints) {
           final double top = constraints.biggest.height;
@@ -524,6 +574,13 @@ class _HomePageState extends State<HomePage>
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildLoginStatement() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
+      child: _LoginPrompt(onTap: _openLogin),
     );
   }
 
@@ -734,7 +791,8 @@ class _HomePageState extends State<HomePage>
   }
 
   Widget _buildUpcomingEvents() {
-    final preview = _events.take(3).toList();
+    final upcoming = _upcoming;
+    final preview = upcoming.take(3).toList();
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 20, 20, 8),
@@ -745,30 +803,43 @@ class _HomePageState extends State<HomePage>
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               const _SectionTitle('UPCOMING EVENTS'),
-              TextButton(
-                onPressed: _showAllEvents,
-                style: TextButton.styleFrom(
-                  foregroundColor: AppColors.navy,
-                  padding: EdgeInsets.zero,
-                  minimumSize: const Size(0, 0),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                child: const Text(
-                  'See all',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.5,
+              if (upcoming.length > 3)
+                TextButton(
+                  onPressed: _showAllEvents,
+                  style: TextButton.styleFrom(
+                    foregroundColor: AppColors.navy,
+                    padding: EdgeInsets.zero,
+                    minimumSize: const Size(0, 0),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: const Text(
+                    'See all',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.5,
+                    ),
                   ),
                 ),
-              ),
             ],
           ),
           const SizedBox(height: 12),
-          ...preview.map((e) => Padding(
-                padding: const EdgeInsets.only(bottom: 10),
-                child: _EventTile(event: e),
-              )),
+          if (preview.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 8),
+              child: Text(
+                'No upcoming events right now. Check back soon.',
+                style: TextStyle(
+                  color: AppColors.textMuted,
+                  fontSize: 12.5,
+                ),
+              ),
+            )
+          else
+            ...preview.map((e) => Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: _EventTile(event: e),
+                )),
         ],
       ),
     );
@@ -854,6 +925,24 @@ class _Event {
   final String year;
   final String title;
   final String time;
+
+  static const Map<String, int> _months = {
+    'JAN': 1,
+    'FEB': 2,
+    'MAR': 3,
+    'APR': 4,
+    'MAY': 5,
+    'JUN': 6,
+    'JUL': 7,
+    'AUG': 8,
+    'SEP': 9,
+    'OCT': 10,
+    'NOV': 11,
+    'DEC': 12,
+  };
+
+  DateTime get date =>
+      DateTime(int.parse(year), _months[month] ?? 1, int.parse(day));
 }
 
 class _AnnouncementMarquee extends StatefulWidget {
@@ -898,8 +987,7 @@ class _AnnouncementMarqueeState extends State<_AnnouncementMarquee>
       _lastElapsed = elapsed;
       return;
     }
-    final dt =
-        (elapsed - _lastElapsed).inMicroseconds / 1e6;
+    final dt = (elapsed - _lastElapsed).inMicroseconds / 1e6;
     _lastElapsed = elapsed;
     if (dt <= 0) return;
 
@@ -1511,246 +1599,495 @@ class _EventTile extends StatelessWidget {
 }
 
 // ============================================================================
-// VACANCY BANNER — animated "looking for a plot?" call-to-action
+// LOGIN PROMPT (static): dark card, plot-grid backdrop, numbered benefits.
 // ============================================================================
-class _VacancyBanner extends StatefulWidget {
-  const _VacancyBanner({required this.onTap});
-
+class _LoginPrompt extends StatelessWidget {
+  const _LoginPrompt({required this.onTap});
   final VoidCallback onTap;
 
-  @override
-  State<_VacancyBanner> createState() => _VacancyBannerState();
-}
+  static const List<String> _benefits = [
+    'Manage your family records in one place',
+    'Track reservations and their status',
+    'Get notified about schedule changes',
+  ];
 
-class _VacancyBannerState extends State<_VacancyBanner>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _loop;
-
-  @override
-  void initState() {
-    super.initState();
-    _loop = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 3200),
-    )..repeat();
-  }
-
-  @override
-  void dispose() {
-    _loop.dispose();
-    super.dispose();
-  }
-
-  Widget _chip(String text) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.12),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.white.withOpacity(0.22)),
-      ),
-      child: Text(
-        text,
-        style: const TextStyle(
-          color: AppColors.white,
-          fontSize: 11.5,
-          fontWeight: FontWeight.w700,
+  Widget _benefitRow(int i, String text) {
+    return Column(
+      children: [
+        if (i != 0)
+          Container(height: 1, color: Colors.white.withOpacity(0.08)),
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          child: Row(
+            children: [
+              Text(
+                '0${i + 1}',
+                style: const TextStyle(
+                  color: AppColors.accentRed,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w900,
+                  letterSpacing: 1.5,
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Text(
+                  text,
+                  style: TextStyle(
+                    color: Colors.white.withOpacity(0.86),
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                    height: 1.3,
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
-      ),
+      ],
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _loop,
-      builder: (context, _) {
-        final t = _loop.value; // 0..1, loops
-        final pulse = (math.sin(t * 2 * math.pi) + 1) / 2; // 0..1, smooth
-
-        return Container(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(20),
-            color: AppColors.navy,
-            border: Border.all(
-              color: AppColors.accentRed.withOpacity(0.45 + 0.55 * pulse),
-              width: 1.6,
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(22),
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [AppColors.navyDark, AppColors.navy],
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: AppColors.navy.withOpacity(0.35),
+              blurRadius: 24,
+              offset: const Offset(0, 12),
             ),
-            boxShadow: [
-              BoxShadow(
-                color: AppColors.accentRed.withOpacity(0.18 + 0.22 * pulse),
-                blurRadius: 16 + 14 * pulse,
-                spreadRadius: 1 + 2 * pulse,
-                offset: const Offset(0, 6),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(22),
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: RepaintBoundary(
+                  child: CustomPaint(
+                    painter: const _PlotGridPainter(
+                      marks: [
+                        [2, 3],
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          width: 28,
+                          height: 2,
+                          color: AppColors.accentRed,
+                        ),
+                        const SizedBox(width: 10),
+                        Text(
+                          'MEMBER ACCESS',
+                          style: TextStyle(
+                            color: Colors.white.withOpacity(0.7),
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 2.4,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    const Text(
+                      'Have an account?',
+                      style: TextStyle(
+                        color: AppColors.white,
+                        fontSize: 28,
+                        fontWeight: FontWeight.w900,
+                        height: 1.05,
+                        letterSpacing: 0.2,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Pick up right where you left off.',
+                      style: TextStyle(
+                        color: Colors.white.withOpacity(0.65),
+                        fontSize: 13.5,
+                        height: 1.4,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    for (int i = 0; i < _benefits.length; i++)
+                      _benefitRow(i, _benefits[i]),
+                    const SizedBox(height: 14),
+
+                    // CTA
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 18,
+                        vertical: 15,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppColors.white,
+                        borderRadius: BorderRadius.circular(14),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.white.withOpacity(0.16),
+                            blurRadius: 16,
+                          ),
+                        ],
+                      ),
+                      child: const Row(
+                        children: [
+                          Text(
+                            'LOG IN',
+                            style: TextStyle(
+                              color: AppColors.navy,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w900,
+                              letterSpacing: 2,
+                            ),
+                          ),
+                          Spacer(),
+                          Icon(
+                            Icons.arrow_forward_rounded,
+                            color: AppColors.accentRed,
+                            size: 20,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Center(
+                      child: Text(
+                        'Secure sign-in  ·  Your records stay private',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: Colors.white.withOpacity(0.5),
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 0.4,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(18.5),
-            child: Stack(
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// VACANCY BANNER (static): same visual language as the login card, red accent.
+// The grid reads as a plot map where a few red plots are "vacant".
+// ============================================================================
+class _VacancyBanner extends StatelessWidget {
+  const _VacancyBanner({required this.onTap});
+
+  final VoidCallback onTap;
+
+  static const List<String> _features = [
+    'Prime locations',
+    'Quick reservation',
+    'Family plots',
+  ];
+
+  Widget _featureStrip() {
+    return Row(
+      children: [
+        for (int i = 0; i < _features.length; i++) ...[
+          if (i != 0)
+            Container(
+              width: 1,
+              height: 34,
+              margin: const EdgeInsets.symmetric(horizontal: 10),
+              color: Colors.white.withOpacity(0.12),
+            ),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // Floating emoji decorations
-                Positioned(
-                  right: 18,
-                  top: 14 + 6 * pulse,
-                  child: const Text('🕊️', style: TextStyle(fontSize: 34)),
-                ),
-                Positioned(
-                  right: 22,
-                  top: 62 - 4 * pulse,
-                  child: Opacity(
-                    opacity: 0.85,
-                    child: const Text('🌿', style: TextStyle(fontSize: 22)),
+                Text(
+                  '0${i + 1}',
+                  style: const TextStyle(
+                    color: AppColors.accentRed,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w900,
+                    letterSpacing: 1.5,
                   ),
                 ),
-
-                // Content
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      // "Limited vacancies" badge with blinking dot
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: AppColors.accentRed,
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: 7,
-                              height: 7,
-                              decoration: BoxDecoration(
-                                color: Colors.white
-                                    .withOpacity(0.35 + 0.65 * pulse),
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            const Text(
-                              'LIMITED VACANCIES',
-                              style: TextStyle(
-                                color: AppColors.white,
-                                fontSize: 10,
-                                fontWeight: FontWeight.w900,
-                                letterSpacing: 1.4,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      const Padding(
-                        padding: EdgeInsets.only(right: 56),
-                        child: Text(
-                          'Looking for a plot?',
-                          style: TextStyle(
-                            color: AppColors.white,
-                            fontSize: 26,
-                            fontWeight: FontWeight.w900,
-                            height: 1.1,
-                            letterSpacing: 0.3,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        'Give your loved ones a peaceful, well kept resting '
-                        'place. Vacant plots are available now. Reserve '
-                        'yours before they are gone. 🌹',
-                        style: TextStyle(
-                          color: Colors.white.withOpacity(0.88),
-                          fontSize: 13.5,
-                          height: 1.45,
-                        ),
-                      ),
-                      const SizedBox(height: 14),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          _chip('Prime locations'),
-                          _chip('Quick reservation'),
-                          _chip('Family plots'),
-                        ],
-                      ),
-                      const SizedBox(height: 16),
-                      Transform.scale(
-                        scale: 1 + 0.025 * pulse,
-                        child: SizedBox(
-                          width: double.infinity,
-                          child: ElevatedButton(
-                            onPressed: widget.onTap,
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: AppColors.accentRed,
-                              foregroundColor: AppColors.white,
-                              elevation: 6,
-                              shadowColor: AppColors.accentRed,
-                              padding: const EdgeInsets.symmetric(vertical: 14),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                            ),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                const Icon(Icons.landscape_rounded, size: 20),
-                                const SizedBox(width: 8),
-                                const Text(
-                                  'FIND AN AVAILABLE PLOT',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.w900,
-                                    letterSpacing: 1.2,
-                                    fontSize: 13.5,
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Transform.translate(
-                                  offset: Offset(4 * pulse, 0),
-                                  child: const Icon(
-                                    Icons.arrow_forward_rounded,
-                                    size: 20,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(
-                            Icons.verified_outlined,
-                            size: 14,
-                            color: Colors.white.withOpacity(0.7),
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            'Free to browse · No commitment',
-                            style: TextStyle(
-                              color: Colors.white.withOpacity(0.7),
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
+                const SizedBox(height: 4),
+                Text(
+                  _features[i],
+                  style: TextStyle(
+                    color: Colors.white.withOpacity(0.88),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    height: 1.25,
                   ),
                 ),
               ],
             ),
           ),
-        );
-      },
+        ],
+      ],
     );
   }
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(22),
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [AppColors.navyDark, AppColors.navy],
+          ),
+          border: Border.all(
+            color: AppColors.accentRed.withOpacity(0.6),
+            width: 1.4,
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: AppColors.accentRed.withOpacity(0.22),
+              blurRadius: 24,
+              spreadRadius: 1,
+              offset: const Offset(0, 8),
+            ),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(20.6),
+          child: Stack(
+            children: [
+              // Plot grid with a few vacant (red) plots
+              Positioned.fill(
+                child: RepaintBoundary(
+                  child: CustomPaint(
+                    painter: const _PlotGridPainter(
+                      marks: [
+                        [1, 2],
+                        [3, 4],
+                        [2, 7],
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+
+              Padding(
+                padding: const EdgeInsets.fromLTRB(22, 20, 22, 18),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // Limited vacancies badge
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppColors.accentRed,
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 7,
+                            height: 7,
+                            decoration: const BoxDecoration(
+                              color: Colors.white,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 7),
+                          const Text(
+                            'LIMITED VACANCIES',
+                            style: TextStyle(
+                              color: AppColors.white,
+                              fontSize: 10,
+                              fontWeight: FontWeight.w900,
+                              letterSpacing: 1.6,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    const Padding(
+                      padding: EdgeInsets.only(right: 40),
+                      child: Text(
+                        'Looking for a plot?',
+                        style: TextStyle(
+                          color: AppColors.white,
+                          fontSize: 28,
+                          fontWeight: FontWeight.w900,
+                          height: 1.05,
+                          letterSpacing: 0.2,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Padding(
+                      padding: const EdgeInsets.only(right: 24),
+                      child: Text(
+                        'Give your loved ones a peaceful, well kept '
+                        'resting place. Vacant plots are available now. '
+                        'Reserve yours before they are gone.',
+                        style: TextStyle(
+                          color: Colors.white.withOpacity(0.78),
+                          fontSize: 13,
+                          height: 1.45,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    Container(
+                      height: 1,
+                      color: Colors.white.withOpacity(0.1),
+                    ),
+                    const SizedBox(height: 14),
+                    _featureStrip(),
+                    const SizedBox(height: 18),
+
+                    // CTA (label shrinks to fit instead of overflowing)
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 18,
+                        vertical: 15,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppColors.accentRed,
+                        borderRadius: BorderRadius.circular(14),
+                        boxShadow: [
+                          BoxShadow(
+                            color: AppColors.accentRed.withOpacity(0.45),
+                            blurRadius: 16,
+                            offset: const Offset(0, 4),
+                          ),
+                        ],
+                      ),
+                      child: const Row(
+                        children: [
+                          Expanded(
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                'FIND AN AVAILABLE PLOT',
+                                maxLines: 1,
+                                style: TextStyle(
+                                  color: AppColors.white,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w900,
+                                  letterSpacing: 1.8,
+                                ),
+                              ),
+                            ),
+                          ),
+                          SizedBox(width: 10),
+                          Icon(
+                            Icons.arrow_forward_rounded,
+                            color: AppColors.white,
+                            size: 20,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Center(
+                      child: Text(
+                        'Free to browse  ·  No commitment',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: Colors.white.withOpacity(0.5),
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 0.4,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// Shared static painter: a grid of small "plots" with a fixed diagonal
+// brightness gradient, concentrated toward the right edge. Each mark is
+// [columnsFromRightEdge, row] and is drawn as a red plot.
+// ============================================================================
+class _PlotGridPainter extends CustomPainter {
+  const _PlotGridPainter({
+    this.marks = const [
+      [2, 3],
+    ],
+  });
+
+  final List<List<int>> marks;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const gap = 15.0;
+    final paint = Paint();
+
+    final cols = ((size.width - 20) / gap).floor();
+
+    for (int c = 0; c <= cols; c++) {
+      for (int r = 0; r * gap < size.height; r++) {
+        final x = 10 + c * gap;
+        final y = 10 + r * gap;
+
+        final fromRight = cols - c;
+        final isMark = marks.any((m) => m[0] == fromRight && m[1] == r);
+
+        if (isMark) {
+          paint.color = AppColors.accentRed.withOpacity(0.85);
+          canvas.drawCircle(Offset(x, y), 3.2, paint);
+          paint.color = AppColors.accentRed.withOpacity(0.12);
+          canvas.drawCircle(Offset(x, y), 9, paint);
+          continue;
+        }
+
+        final side = (x / size.width).clamp(0.0, 1.0);
+        final wave = (math.sin((x * 0.9 + y) / 70) + 1) / 2;
+        final a = (0.04 + 0.26 * math.pow(wave, 3)) * (0.25 + 0.75 * side);
+
+        paint.color = Colors.white.withOpacity(a.toDouble());
+        canvas.drawCircle(Offset(x, y), 1.3, paint);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _PlotGridPainter old) => old.marks != marks;
 }

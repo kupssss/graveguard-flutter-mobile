@@ -5,11 +5,51 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'floor.dart';
-import 'pathfinder.dart'; 
+import 'pathfinder.dart';
+import 'data.dart';
+
 const bool kShowClusters = true;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CONFIG 
+// NICHE STATUS COLORS
+// Vacant = no record in the data OR a record marked vacant (both look the same).
+// Bone deposits (decorative) never use these colors.
+// ─────────────────────────────────────────────────────────────────────────────
+const Color kNicheVacantColor = Color(0xFF81C784); // green  – available
+const Color kNicheReservedColor = Color(0xFFBA68C8); // purple – reserved
+const Color kNicheOccupiedColor = Color(0xFF64B5F6); // blue   – occupied, lease active
+const Color kNicheExpiringColor = Color(0xFFFFCA28); // amber  – occupied, lease expiring
+const Color kNicheCriticalColor = Color(0xFFE57373); // red    – occupied, lease critical / renewal due
+
+/// Row numbering: R1 is the TOP niche of a column. Set to true if your data
+/// numbers rows from the bottom instead.
+const bool kRowOneAtBottom = false;
+
+Color _nicheColor(String clusterId, int columnIndex, int row) {
+  final record = MemorialRepository.byKey('CL$clusterId-C$columnIndex-R$row');
+  if (record == null) return kNicheVacantColor;
+  if (record.isOccupied) {
+    // lease_status comes from the Django API: active / expiring / critical
+    switch (record.leaseStatus?.toLowerCase()) {
+      case 'expiring':
+        return kNicheExpiringColor;
+      case 'critical':
+        return kNicheCriticalColor;
+      default:
+        return kNicheOccupiedColor;
+    }
+  }
+  if (record.isReserved) return kNicheReservedColor;
+  return kNicheVacantColor;
+}
+
+Color _shade(Color c, double amount) {
+  final hsl = HSLColor.fromColor(c);
+  return hsl.withLightness((hsl.lightness - amount).clamp(0.0, 1.0)).toColor();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CONFIG
 // ─────────────────────────────────────────────────────────────────────────────
 const List<Map<String, dynamic>> _clusterConfigs = [
   {
@@ -180,7 +220,7 @@ const List<Map<String, dynamic>> _clusterConfigs = [
     'isVertical': false, 'flip': true, 'labelSide': 'bottom',
     'labelDy': 1000.0, 'labelDx': 1000.0,
   },
-  // ── DECORATIVE ────────────────────────────────────────────────────────────
+  // ── DECORATIVE (bone deposits keep their own fixed color) ─────────────────
   {
     'id': 'D3', 'label': 'bone deposit', 'decorative': true,
     'color': Color(0xFFBCAAA4), 'startX': 1703.0,
@@ -197,7 +237,6 @@ const List<Map<String, dynamic>> _clusterConfigs = [
     'rowCount': 4, 'isVertical': false, 'flip': true,
     'labelSide': 'bottom', 'labelDy': 1000.0, 'labelDx': 1000.0,
   },
-
   {
     'id': 'D1', 'label': 'bone deposit', 'decorative': true,
     'color': Color(0xFFBCAAA4), 'startX': 1050.0,
@@ -215,7 +254,6 @@ const List<Map<String, dynamic>> _clusterConfigs = [
     'labelSide': 'bottom', 'labelDy': 1000.0, 'labelDx': 1000.0,
   },
 ];
-
 
 const List<Map<String, dynamic>> _crossConfigs = [
   {
@@ -322,7 +360,6 @@ List<Offset> _convexHull(List<Offset> pts) {
   upper.removeLast();
   return [...lower, ...upper];
 }
-
 
 List<ClusterHitTarget>? _cachedTargets;
 double _cachedTargetsYaw = double.nan;
@@ -479,7 +516,7 @@ class Cluster extends StatelessWidget {
     if (!kShowClusters) return const SizedBox.shrink();
 
     return ListenableBuilder(
-      listenable: Floor.repaint,
+      listenable: Listenable.merge([Floor.repaint, MemorialRepository.version]),
       builder: (_, __) {
         final w = Floor.canvasWidth;
         final h = Floor.canvasHeight;
@@ -597,7 +634,12 @@ class _SelectionPainter extends CustomPainter {
 // CLUSTER PAINTER — static geometry, cached label painters
 // ============================================================================
 class _ClusterPainter extends CustomPainter {
-  _ClusterPainter() : super(repaint: Floor.repaint);
+  // Repaints on view changes AND whenever the memorial data changes, so niche
+  // colors update right after a sync / reservation.
+  _ClusterPainter()
+      : super(
+          repaint: Listenable.merge([Floor.repaint, MemorialRepository.version]),
+        );
 
   static const double kColumnFontSize = 150.0;
   static const double kClusterFontSize = 500.0;
@@ -621,7 +663,17 @@ class _ClusterPainter extends CustomPainter {
     items.sort((a, b) => a.col.depthKey.compareTo(b.col.depthKey));
 
     for (final it in items) {
-      _drawBlock(canvas, it.col, it.color);
+      // Per-niche status colors for real clusters; null for bone deposits.
+      List<Color>? rowColors;
+      if (!it.decorative) {
+        final n = it.col.rowCount;
+        rowColors = List<Color>.generate(n, (r) {
+          final row = kRowOneAtBottom ? (n - r) : (r + 1);
+          return _nicheColor(it.clusterId, it.col.index, row);
+        });
+      }
+
+      _drawBlock(canvas, it.col, it.color, rowColors: rowColors);
       if (!it.decorative) _drawColumnLabel(canvas, it.col);
     }
 
@@ -744,9 +796,7 @@ class _ClusterPainter extends CustomPainter {
       return p..close();
     }
 
-    final hsl = HSLColor.fromColor(discColor);
-    final sideColor =
-        hsl.withLightness((hsl.lightness - 0.25).clamp(0.0, 1.0)).toColor();
+    final sideColor = _shade(discColor, 0.25);
 
     canvas.drawPath(
       extrudeRing(
@@ -754,7 +804,6 @@ class _ClusterPainter extends CustomPainter {
       Paint()..color = Colors.black26,
     );
 
-  
     canvas.drawPath(
       extrudeRing(ring, discThickness),
       Paint()..color = sideColor,
@@ -811,10 +860,7 @@ class _ClusterPainter extends CustomPainter {
       return p..close();
     }
 
-    final crossHsl = HSLColor.fromColor(crossColor);
-    final crossSide = crossHsl
-        .withLightness((crossHsl.lightness - 0.30).clamp(0.0, 1.0))
-        .toColor();
+    final crossSide = _shade(crossColor, 0.30);
 
     // Shadow
     canvas.drawPath(
@@ -851,16 +897,17 @@ class _ClusterPainter extends CustomPainter {
   }
 
   // ── BLOCK ─────────────────────────────────────────────────────────────
-  void _drawBlock(Canvas canvas, _Column block, Color topColor) {
-    final hsl = HSLColor.fromColor(topColor);
-
-    final topFaceColor = topColor;
-    final nearHorizColor =
-        hsl.withLightness((hsl.lightness - 0.18).clamp(0.0, 1.0)).toColor();
-    final nearSideColor =
-        hsl.withLightness((hsl.lightness - 0.28).clamp(0.0, 1.0)).toColor();
-    final farColor =
-        hsl.withLightness((hsl.lightness - 0.38).clamp(0.0, 1.0)).toColor();
+  // rowColors == null  → whole block uses [topColor] shades (bone deposits).
+  // rowColors != null  → each niche row's vertical faces use its status color.
+  void _drawBlock(
+    Canvas canvas,
+    _Column block,
+    Color topColor, {
+    List<Color>? rowColors,
+  }) {
+    const double farDelta = 0.38;
+    const double nearHorizDelta = 0.18;
+    const double nearSideDelta = 0.28;
 
     // Shadow
     canvas.drawPath(
@@ -892,13 +939,25 @@ class _ClusterPainter extends CustomPainter {
     final Offset farSideA = showLeftEdge ? block.p2 : block.p1;
     final Offset farSideB = showLeftEdge ? block.p3 : block.p4;
 
-    _drawVerticalFace(canvas, farHorizA, farHorizB, block.height, farColor);
-    _drawVerticalFace(canvas, farSideA, farSideB, block.height, farColor);
-    _drawVerticalFace(
-        canvas, nearHorizA, nearHorizB, block.height, nearHorizColor);
-    _drawVerticalFace(
-        canvas, nearSideA, nearSideB, block.height, nearSideColor);
+    final rows = block.rowCount;
+    final rowH = block.height / rows;
 
+    // Draws one wall, split into [rows] bands (one per niche).
+    void drawWall(Offset a, Offset b, double delta) {
+      for (int r = 0; r < rows; r++) {
+        final base = rowColors != null ? rowColors[r] : topColor;
+        _drawVerticalFace(
+          canvas, a, b, rowH, _shade(base, delta), yOffset: rowH * r,
+        );
+      }
+    }
+
+    drawWall(farHorizA, farHorizB, farDelta);
+    drawWall(farSideA, farSideB, farDelta);
+    drawWall(nearHorizA, nearHorizB, nearHorizDelta);
+    drawWall(nearSideA, nearSideB, nearSideDelta);
+
+    // Top face stays neutral for real niches; bone deposits keep their color.
     canvas.drawPath(
       Path()
         ..moveTo(block.p1.dx, block.p1.dy)
@@ -906,15 +965,14 @@ class _ClusterPainter extends CustomPainter {
         ..lineTo(block.p3.dx, block.p3.dy)
         ..lineTo(block.p4.dx, block.p4.dy)
         ..close(),
-      Paint()..color = topFaceColor,
+      Paint()..color = topColor,
     );
 
-    final rowH = block.height / block.rowCount;
     final nicheLine = Paint()
       ..color = Colors.black.withOpacity(0.45)
       ..strokeWidth = 1.6;
 
-    for (int r = 1; r < block.rowCount; r++) {
+    for (int r = 1; r < rows; r++) {
       final yShift = rowH * r;
       canvas.drawLine(
         Offset(nearHorizA.dx, nearHorizA.dy + yShift),
@@ -967,14 +1025,19 @@ class _ClusterPainter extends CustomPainter {
   }
 
   void _drawVerticalFace(
-    Canvas canvas, Offset a, Offset b, double height, Color color,
-  ) {
+    Canvas canvas,
+    Offset a,
+    Offset b,
+    double height,
+    Color color, {
+    double yOffset = 0,
+  }) {
     canvas.drawPath(
       Path()
-        ..moveTo(a.dx, a.dy)
-        ..lineTo(b.dx, b.dy)
-        ..lineTo(b.dx, b.dy + height)
-        ..lineTo(a.dx, a.dy + height)
+        ..moveTo(a.dx, a.dy + yOffset)
+        ..lineTo(b.dx, b.dy + yOffset)
+        ..lineTo(b.dx, b.dy + yOffset + height)
+        ..lineTo(a.dx, a.dy + yOffset + height)
         ..close(),
       Paint()..color = color,
     );
@@ -1029,12 +1092,6 @@ class _ClusterPainter extends CustomPainter {
       textDirection: TextDirection.ltr,
     )..layout();
 
-    final fillTp = TextPainter(
-      text: const TextSpan(
-        text: '',
-      ),
-      textDirection: TextDirection.ltr,
-    );
     final fill = TextPainter(
       text: TextSpan(
         text: label,
@@ -1051,13 +1108,15 @@ class _ClusterPainter extends CustomPainter {
       ),
       textDirection: TextDirection.ltr,
     )..layout();
-    fillTp.dispose();
 
     final double labelX = centerX - fill.width / 2 + labelDx;
     final double labelY = minY - fill.height - kClusterLabelGap + labelDy;
 
     strokeTp.paint(canvas, Offset(labelX, labelY));
     fill.paint(canvas, Offset(labelX, labelY));
+
+    strokeTp.dispose();
+    fill.dispose();
   }
 
   void _drawStyledLabel(

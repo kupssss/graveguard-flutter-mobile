@@ -27,6 +27,8 @@ class SyncService with WidgetsBindingObserver {
 
   static final ValueNotifier<bool> online = ValueNotifier<bool>(true);
 
+  /// Set while a newer version exists on the server and has not been installed yet.
+  /// With [autoInstall] on, this only stays set if the download failed.
   static final ValueNotifier<String?> updateAvailable =
       ValueNotifier<String?>(null);
 
@@ -36,13 +38,25 @@ class SyncService with WidgetsBindingObserver {
 
   static const bool cachePhotos = true;
 
+  /// true  = new records download by themselves as soon as the server has them.
+  /// false = the app only shows an "update available" prompt and waits for a tap.
+  static const bool autoInstall = true;
+
+  /// How often the app asks the server whether anything changed.
   static const Duration checkEvery = Duration(seconds: 15);
+
+  /// If the server's version endpoint does not answer, still reload this often.
+  static const Duration fallbackReload = Duration(minutes: 10);
+
+  /// After a failed automatic download, wait this long before trying again.
+  static const Duration retryAfterFailure = Duration(seconds: 60);
 
   static Timer? _timer;
   static StreamSubscription<List<ConnectivityResult>>? _sub;
   static bool _started = false;
   static bool _checking = false;
   static String? _dismissedVersion;
+  static DateTime? _retryAt;
 
   static String? _photosDoneFor;
   static Future<void>? _photoRun;
@@ -93,6 +107,13 @@ class SyncService with WidgetsBindingObserver {
     if (online.value != v) online.value = v;
   }
 
+  static bool _syncedLongerAgoThan(Duration d) {
+    final t = MemorialRepository.lastSynced.value;
+    return t == null || DateTime.now().difference(t) > d;
+  }
+
+  /// Asks the server whether anything changed and, when it did, downloads it.
+  /// [userInitiated] ignores the "later" choice and the retry delay.
   static Future<void> checkNow({bool userInitiated = false}) async {
     if (_checking || installing.value) return;
     _checking = true;
@@ -101,6 +122,7 @@ class SyncService with WidgetsBindingObserver {
       _setOnline(r.reachable);
       if (!r.reachable) return;
 
+      // First run with nothing saved: just download everything.
       if (!MemorialRepository.hasData) {
         await MemorialRepository.load(serverVersion: r.version);
         if (cachePhotos && MemorialRepository.hasData) {
@@ -109,21 +131,36 @@ class SyncService with WidgetsBindingObserver {
         return;
       }
 
-      if (cachePhotos &&
-          !installing.value &&
-          _photosDoneFor != (MemorialRepository.localVersion ?? '')) {
-        unawaited(prefetchPhotos());
-      }
-
       final serverV = r.version;
-      if (serverV == null) return;
+      final localV = MemorialRepository.localVersion;
 
-      if (serverV != MemorialRepository.localVersion) {
-        if (userInitiated || serverV != _dismissedVersion) {
+      final changed = serverV != null && serverV != localV;
+      // The version endpoint failed or was empty: do not stay stale forever.
+      final stale = serverV == null && _syncedLongerAgoThan(fallbackReload);
+
+      if (changed || stale) {
+        if (autoInstall) {
+          final waiting = _retryAt != null &&
+              DateTime.now().isBefore(_retryAt!) &&
+              !userInitiated;
+          if (!waiting) {
+            if (changed) updateAvailable.value = serverV;
+            final ok = await _install(changed ? serverV : null);
+            _retryAt = ok ? null : DateTime.now().add(retryAfterFailure);
+          }
+        } else if (changed && (userInitiated || serverV != _dismissedVersion)) {
           updateAvailable.value = serverV;
         }
-      } else {
-        updateAvailable.value = null;
+        return;
+      }
+
+      // Up to date.
+      updateAvailable.value = null;
+
+      if (cachePhotos &&
+          !installing.value &&
+          _photosDoneFor != (localV ?? '')) {
+        unawaited(prefetchPhotos());
       }
     } finally {
       _checking = false;
@@ -135,8 +172,16 @@ class SyncService with WidgetsBindingObserver {
     updateAvailable.value = null;
   }
 
-  static Future<bool> installUpdate() async {
-    final target = updateAvailable.value;
+  /// For an "Update" button. Installs the version the server announced.
+  static Future<bool> installUpdate() => _install(updateAvailable.value);
+
+  /// For pull-to-refresh. Downloads everything again whatever the version says.
+  static Future<bool> forceRefresh() async {
+    if (installing.value) return false;
+    return _install(null);
+  }
+
+  static Future<bool> _install(String? target) async {
     installing.value = true;
     installProgress.value = 0;
     try {

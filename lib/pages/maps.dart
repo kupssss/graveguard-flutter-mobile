@@ -402,6 +402,23 @@ class _MapsPageState extends State<MapsPage> {
     );
   }
 
+  // Legend sits at the bottom-left of the map. When the red error banner is
+  // showing it moves up so the two never overlap.
+  Widget _buildLegend() {
+    return ValueListenableBuilder<String?>(
+      valueListenable: MemorialRepository.error,
+      builder: (context, err, child) {
+        return AnimatedPositioned(
+          duration: const Duration(milliseconds: 200),
+          left: 8,
+          bottom: err == null ? 8 : 72,
+          child: child!,
+        );
+      },
+      child: const _MapLegend(),
+    );
+  }
+
   Widget _buildSearchOverlay() {
     return Positioned(
       top: 8,
@@ -663,6 +680,7 @@ class _MapsPageState extends State<MapsPage> {
                           ),
                         ),
                         _buildSearchOverlay(),
+                        _buildLegend(),
                         _buildErrorBanner(),
                         const OfflineBanner(),
                         const PhotoSyncBanner(),
@@ -674,6 +692,113 @@ class _MapsPageState extends State<MapsPage> {
             ),
             _buildControlBar(),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// LEGEND — collapsed to a small pill by default so it never covers the map.
+// Tap to expand; tap again to collapse. Colors come from cluster.dart so the
+// legend can never drift out of sync with the map.
+// ============================================================================
+class _MapLegend extends StatefulWidget {
+  const _MapLegend();
+
+  @override
+  State<_MapLegend> createState() => _MapLegendState();
+}
+
+class _MapLegendState extends State<_MapLegend> {
+  bool _open = false;
+
+  static const Color _boneColor = Color(0xFFBCAAA4);
+
+  static const List<(Color, String)> _items = [
+    (kNicheVacantColor, 'Vacant'),
+    (kNicheReservedColor, 'Reserved'),
+    (kNicheOccupiedColor, 'Occupied'),
+    (kNicheExpiringColor, 'Lease expiring'),
+    (kNicheCriticalColor, 'Lease critical'),
+    (_boneColor, 'Bone deposit'),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.white.withOpacity(0.94),
+      elevation: 3,
+      borderRadius: BorderRadius.circular(12),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () => setState(() => _open = !_open),
+        child: AnimatedSize(
+          duration: const Duration(milliseconds: 180),
+          alignment: Alignment.bottomLeft,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.palette_outlined,
+                        size: 16, color: AppColors.navy),
+                    const SizedBox(width: 6),
+                    const Text(
+                      'Legend',
+                      style: TextStyle(
+                        color: AppColors.navy,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 12,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Icon(
+                      _open ? Icons.expand_more : Icons.expand_less,
+                      size: 16,
+                      color: AppColors.navy,
+                    ),
+                  ],
+                ),
+                if (_open) ...[
+                  const SizedBox(height: 6),
+                  for (final item in _items)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 3),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 14,
+                            height: 14,
+                            decoration: BoxDecoration(
+                              color: item.$1,
+                              borderRadius: BorderRadius.circular(3),
+                              border: Border.all(
+                                color: Colors.black.withOpacity(0.35),
+                                width: 1,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            item.$2,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: Colors.black87,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ],
+            ),
+          ),
         ),
       ),
     );
