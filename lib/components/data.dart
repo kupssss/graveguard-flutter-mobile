@@ -10,7 +10,7 @@ import 'package:path_provider/path_provider.dart';
 class ApiConfig {
   static const String _rawBaseUrl = String.fromEnvironment(
     'API_BASE_URL',
-    defaultValue: 'https://graveguard-6f71c53d057c.herokuapp.com',
+    defaultValue: 'http://192.168.100.59:8000',
   );
 
   static String get baseUrl => _rawBaseUrl.replaceAll(RegExp(r'/+$'), '');
@@ -29,6 +29,61 @@ class ApiConfig {
     'Accept': 'application/json',
     'Cache-Control': 'no-cache',
   };
+}
+
+// ============================================================================
+// AUTH SESSION
+// ============================================================================
+
+/// Holds the currently logged-in user (in memory).
+/// Set automatically by [RegistrationApi.login] on success.
+/// Call [AuthSession.signOut] from your logout button.
+class AuthSession {
+  AuthSession._();
+
+  static final ValueNotifier<Map<String, dynamic>?> user =
+      ValueNotifier<Map<String, dynamic>?>(null);
+
+  static bool get isLoggedIn => user.value != null;
+
+  static String? get fullName => _clean(user.value?['full_name']);
+  static String? get email => _clean(user.value?['email']);
+  static String? get purpose => _clean(user.value?['purpose']);
+
+  /// Normalized role key: 'visitor', 'reserve' or 'manage' (null if unknown).
+  static String? get role => purpose?.toLowerCase();
+
+  /// Only the Reserve role may inquire about / reserve a vacant niche.
+  /// If the server did not send a role at all, we do not block the user.
+  static bool get canReserve => role == null || role == 'reserve';
+
+  /// Friendly role name for messages.
+  static String get roleLabel => switch (role) {
+        'visitor' => 'Visitor',
+        'manage' => 'Grave Manager',
+        'reserve' => 'Reserver',
+        _ => purpose ?? 'Guest',
+      };
+
+  /// Bearer token issued by the server at login (cleared at logout).
+  static String? token;
+
+  /// Default headers + Authorization when a token exists.
+  static Map<String, String> get authHeaders => {
+        ...ApiConfig.headers,
+        if (token != null) 'Authorization': 'Bearer $token',
+      };
+
+  static void signIn(Map<String, dynamic>? data, {String? token}) {
+    // Server may not return a user map; still mark the session as active.
+    AuthSession.token = token;
+    user.value = data ?? <String, dynamic>{'logged_in': true};
+  }
+
+  static void signOut() {
+    token = null;
+    user.value = null;
+  }
 }
 
 enum MemorialIcon { cross, bird }
@@ -583,10 +638,13 @@ class RegistrationApi {
       }
 
       if (res.statusCode == 200 && body['ok'] == true) {
-        return LoginResult(
-          ok: true,
-          user: (body['user'] as Map?)?.cast<String, dynamic>(),
+        final user = (body['user'] as Map?)?.cast<String, dynamic>();
+        // Mark the user as logged in for the whole app.
+        AuthSession.signIn(
+          user ?? {'email': email},
+          token: _clean(body['token']),
         );
+        return LoginResult(ok: true, user: user);
       }
 
       return LoginResult(
@@ -619,11 +677,404 @@ class RegistrationApi {
     }
   }
 
+  /// Tells the server to delete the token, then clears the local session.
+  /// The local session is always cleared, even if the network call fails.
+  static Future<void> logout() async {
+    final headers = AuthSession.authHeaders;
+    try {
+      await http
+          .post(ApiConfig.api('/api/logout/'), headers: headers)
+          .timeout(ApiConfig.pingTimeout);
+    } catch (e) {
+      if (kDebugMode) debugPrint('logout request failed: $e');
+    } finally {
+      AuthSession.signOut();
+    }
+  }
+
   static dynamic _decodeJson(List<int> bytes) {
     try {
       return jsonDecode(utf8.decode(bytes));
     } catch (_) {
       return null;
+    }
+  }
+}
+
+// ============================================================================
+// TICKETS (inquiries / messages)
+// ============================================================================
+
+class TicketResult {
+  final bool ok;
+  final String? ticketNo;
+  final String? message;
+  final String? code;
+
+  const TicketResult({
+    required this.ok,
+    this.ticketNo,
+    this.message,
+    this.code,
+  });
+
+  bool get isUnauthorized => code == 'unauthorized';
+  bool get isRoleBlocked => code == 'role_not_allowed';
+  bool get isClosed => code == 'closed';
+  bool get isNetwork => code == 'network';
+}
+
+class TicketSummary {
+  final String ticketNo;
+  final String topic;
+  final String topicLabel;
+  final String subject;
+  final String status;
+  final String statusLabel;
+  final String source; // 'app' | 'chatbot'
+  final String? closedBy; // 'user' | 'admin' | null
+  final String? plotKey;
+  final bool unread;
+  final DateTime? createdAt;
+  final DateTime? lastReplyAt;
+  final DateTime? lastActivityAt;
+
+  const TicketSummary({
+    required this.ticketNo,
+    required this.topic,
+    required this.topicLabel,
+    required this.subject,
+    required this.status,
+    required this.statusLabel,
+    this.source = 'app',
+    this.closedBy,
+    this.plotKey,
+    this.unread = false,
+    this.createdAt,
+    this.lastReplyAt,
+    this.lastActivityAt,
+  });
+
+  bool get isClosed => status == 'closed';
+  bool get fromChatbot => source == 'chatbot';
+
+  /// Newest activity first in the inbox.
+  DateTime get sortTime =>
+      lastActivityAt ??
+      lastReplyAt ??
+      createdAt ??
+      DateTime.fromMillisecondsSinceEpoch(0);
+
+  factory TicketSummary.fromJson(Map<String, dynamic> j) {
+    return TicketSummary(
+      ticketNo: _clean(j['ticket_no']) ?? '',
+      topic: _clean(j['topic']) ?? 'other',
+      topicLabel: _clean(j['topic_label']) ?? '',
+      subject: _clean(j['subject']) ?? '',
+      status: _clean(j['status']) ?? 'open',
+      statusLabel: _clean(j['status_label']) ?? '',
+      source: _clean(j['source']) ?? 'app',
+      closedBy: _clean(j['closed_by']),
+      plotKey: _clean(j['plot_key']),
+      unread: j['unread'] == true,
+      createdAt: DateTime.tryParse(_clean(j['created_at']) ?? ''),
+      lastReplyAt: DateTime.tryParse(_clean(j['last_reply_at']) ?? ''),
+      lastActivityAt: DateTime.tryParse(_clean(j['last_activity_at']) ?? ''),
+    );
+  }
+}
+
+class TicketReplyItem {
+  final int id;
+  final String senderType; // 'user' | 'admin' | 'bot'
+  final String senderName;
+  final String message;
+  final DateTime? createdAt;
+
+  const TicketReplyItem({
+    required this.id,
+    required this.senderType,
+    required this.senderName,
+    required this.message,
+    this.createdAt,
+  });
+
+  bool get fromStaff => senderType == 'admin';
+  bool get fromBot => senderType == 'bot';
+
+  factory TicketReplyItem.fromJson(Map<String, dynamic> j) {
+    return TicketReplyItem(
+      id: _asInt(j['id']) ?? 0,
+      senderType: _clean(j['sender_type']) ?? 'user',
+      senderName: _clean(j['sender_name']) ?? '',
+      message: _clean(j['message']) ?? '',
+      createdAt: DateTime.tryParse(_clean(j['created_at']) ?? ''),
+    );
+  }
+}
+
+class TicketThread {
+  final TicketSummary ticket;
+  final String message;
+  final List<TicketReplyItem> replies;
+
+  const TicketThread({
+    required this.ticket,
+    required this.message,
+    required this.replies,
+  });
+}
+
+class TicketApi {
+  TicketApi._();
+
+  static TicketResult _failure(http.Response res, dynamic body) {
+    final map = body is Map ? body : const {};
+    var code = map['code']?.toString();
+    if (res.statusCode == 401) {
+      code = 'unauthorized';
+      AuthSession.signOut(); // token is no longer valid
+    }
+    return TicketResult(
+      ok: false,
+      code: code,
+      message: map['error']?.toString() ?? 'Server returned ${res.statusCode}.',
+    );
+  }
+
+  static const TicketResult _timeout = TicketResult(
+    ok: false,
+    code: 'network',
+    message: 'Connection timed out. Please try again.',
+  );
+  static const TicketResult _offline = TicketResult(
+    ok: false,
+    code: 'network',
+    message: 'No internet connection.',
+  );
+
+  /// Opens a new ticket. For a niche inquiry use topic 'plot_inquiry'
+  /// and pass the plot key, e.g. 'CL1-C2-R3'.
+  static Future<TicketResult> create({
+    required String topic,
+    String? subject,
+    String message = '',
+    String? plotKey,
+    String? phone,
+  }) async {
+    try {
+      final res = await http
+          .post(
+            ApiConfig.api('/api/tickets/'),
+            headers: {
+              ...AuthSession.authHeaders,
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({
+              'topic': topic,
+              if (subject != null && subject.isNotEmpty) 'subject': subject,
+              'message': message,
+              if (plotKey != null) 'plot_key': plotKey,
+              if (phone != null && phone.isNotEmpty) 'phone': phone,
+            }),
+          )
+          .timeout(ApiConfig.timeout);
+
+      final body = RegistrationApi._decodeJson(res.bodyBytes);
+      if (res.statusCode == 200 && body is Map && body['ok'] == true) {
+        return TicketResult(
+          ok: true,
+          ticketNo: body['ticket_no']?.toString(),
+          message: body['message']?.toString(),
+        );
+      }
+      return _failure(res, body);
+    } on TimeoutException {
+      return _timeout;
+    } on SocketException {
+      return _offline;
+    } catch (e) {
+      if (kDebugMode) debugPrint('ticket create failed: $e');
+      return const TicketResult(
+        ok: false,
+        code: 'unknown',
+        message: 'Could not send your message.',
+      );
+    }
+  }
+
+  static Future<({List<TicketSummary> tickets, int unread, String? error})>
+      list() async {
+    try {
+      final res = await http
+          .get(ApiConfig.api('/api/tickets/'), headers: AuthSession.authHeaders)
+          .timeout(ApiConfig.timeout);
+
+      final body = RegistrationApi._decodeJson(res.bodyBytes);
+      if (res.statusCode == 401) AuthSession.signOut();
+      if (res.statusCode != 200 || body is! Map) {
+        return (
+          tickets: <TicketSummary>[],
+          unread: 0,
+          error: res.statusCode == 401
+              ? 'Your session has expired. Please log in again.'
+              : 'Could not load your messages.',
+        );
+      }
+
+      final items = (body['tickets'] as List? ?? const [])
+          .whereType<Map>()
+          .map((m) => TicketSummary.fromJson(m.cast<String, dynamic>()))
+          .toList()
+        ..sort((a, b) => b.sortTime.compareTo(a.sortTime));
+      return (tickets: items, unread: _asInt(body['unread']) ?? 0, error: null);
+    } on TimeoutException {
+      return (
+        tickets: <TicketSummary>[],
+        unread: 0,
+        error: 'Connection timed out. Please try again.',
+      );
+    } on SocketException {
+      return (
+        tickets: <TicketSummary>[],
+        unread: 0,
+        error: 'No internet connection.',
+      );
+    } catch (e) {
+      if (kDebugMode) debugPrint('ticket list failed: $e');
+      return (
+        tickets: <TicketSummary>[],
+        unread: 0,
+        error: 'Could not load your messages.',
+      );
+    }
+  }
+
+  /// The ticket and its conversation (staff notes are never included).
+  static Future<TicketThread?> detail(String ticketNo) async {
+    try {
+      final res = await http
+          .get(
+            ApiConfig.api('/api/tickets/$ticketNo/'),
+            headers: AuthSession.authHeaders,
+          )
+          .timeout(ApiConfig.timeout);
+
+      if (res.statusCode == 401) AuthSession.signOut();
+      final body = RegistrationApi._decodeJson(res.bodyBytes);
+      if (res.statusCode != 200 || body is! Map<String, dynamic>) return null;
+
+      return TicketThread(
+        ticket: TicketSummary.fromJson(body),
+        message: _clean(body['message']) ?? '',
+        replies: (body['replies'] as List? ?? const [])
+            .whereType<Map>()
+            .map((m) => TicketReplyItem.fromJson(m.cast<String, dynamic>()))
+            .toList(),
+      );
+    } catch (e) {
+      if (kDebugMode) debugPrint('ticket detail failed: $e');
+      return null;
+    }
+  }
+
+  static Future<TicketResult> reply(String ticketNo, String message) async {
+    try {
+      final res = await http
+          .post(
+            ApiConfig.api('/api/tickets/$ticketNo/reply/'),
+            headers: {
+              ...AuthSession.authHeaders,
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({'message': message}),
+          )
+          .timeout(ApiConfig.timeout);
+
+      final body = RegistrationApi._decodeJson(res.bodyBytes);
+      if (res.statusCode == 200 && body is Map && body['ok'] == true) {
+        return TicketResult(ok: true, ticketNo: ticketNo);
+      }
+      return _failure(res, body);
+    } on TimeoutException {
+      return _timeout;
+    } on SocketException {
+      return _offline;
+    } catch (e) {
+      if (kDebugMode) debugPrint('ticket reply failed: $e');
+      return const TicketResult(
+        ok: false,
+        code: 'unknown',
+        message: 'Could not send your reply.',
+      );
+    }
+  }
+
+  /// Saves the whole chatbot conversation for the staff (LIVE AGENT).
+  /// transcript = [{'from': 'user'|'bot', 'text': '...'}, ...]
+  static Future<TicketResult> liveAgent(
+      List<Map<String, String>> transcript) async {
+    try {
+      final res = await http
+          .post(
+            ApiConfig.api('/api/tickets/live-agent/'),
+            headers: {
+              ...AuthSession.authHeaders,
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({'transcript': transcript}),
+          )
+          .timeout(ApiConfig.timeout);
+
+      final body = RegistrationApi._decodeJson(res.bodyBytes);
+      if (res.statusCode == 200 && body is Map && body['ok'] == true) {
+        return TicketResult(
+          ok: true,
+          ticketNo: body['ticket_no']?.toString(),
+          message: body['message']?.toString(),
+        );
+      }
+      return _failure(res, body);
+    } on TimeoutException {
+      return _timeout;
+    } on SocketException {
+      return _offline;
+    } catch (e) {
+      if (kDebugMode) debugPrint('live agent failed: $e');
+      return const TicketResult(
+        ok: false,
+        code: 'unknown',
+        message: 'Could not reach our staff.',
+      );
+    }
+  }
+
+  /// The user closes their own ticket.
+  static Future<TicketResult> close(String ticketNo) async {
+    try {
+      final res = await http
+          .post(
+            ApiConfig.api('/api/tickets/$ticketNo/close/'),
+            headers: AuthSession.authHeaders,
+          )
+          .timeout(ApiConfig.timeout);
+
+      final body = RegistrationApi._decodeJson(res.bodyBytes);
+      if (res.statusCode == 200 && body is Map && body['ok'] == true) {
+        return TicketResult(ok: true, ticketNo: ticketNo);
+      }
+      return _failure(res, body);
+    } on TimeoutException {
+      return _timeout;
+    } on SocketException {
+      return _offline;
+    } catch (e) {
+      if (kDebugMode) debugPrint('ticket close failed: $e');
+      return const TicketResult(
+        ok: false,
+        code: 'unknown',
+        message: 'Could not close the ticket.',
+      );
     }
   }
 }

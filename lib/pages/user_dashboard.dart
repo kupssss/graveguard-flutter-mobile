@@ -7,12 +7,17 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
-import '../components/data.dart' show MemorialRepository;
+import '../components/chatbot.dart';
+import '../components/data.dart'
+    show AuthSession, MemorialRepository, RegistrationApi, TicketApi;
+import '../components/messages_sheet.dart';
 import '../components/pathfinder.dart';
+import '../components/read_store.dart';
 import '../components/route_search.dart';
 import '../theme/app_theme.dart';
 import 'grave_list.dart';
 import 'history.dart';
+import 'login.dart'; // <-- change to your real login page file
 import 'maps.dart';
 import 'media.dart';
 import 'vacancy.dart';
@@ -20,9 +25,6 @@ import 'vacancy.dart';
 const String _kOfficePhone = '+63 (2) 8888 1234';
 const String _kLeaseFee = '₱5,000.00';
 const int _kLeaseYears = 5;
-const String _kStaffNote =
-    "Our staff isn't available right now, but they will surely answer your "
-    "concern once they're available.";
 
 enum _Role { visitor, reserve, manage }
 
@@ -119,19 +121,6 @@ class _RepoStats {
   final Map<int, int> byCluster;
 }
 
-class _ChatMsg {
-  const _ChatMsg(this.text, {this.mine = false, this.staffNote = false});
-  final String text;
-  final bool mine;
-  final bool staffNote;
-}
-
-class _Faq {
-  const _Faq(this.keys, this.answer);
-  final List<String> keys;
-  final String Function() answer;
-}
-
 // ----------------------------------------------------------------------------
 // Shared content (same data the Home page shows)
 // ----------------------------------------------------------------------------
@@ -211,8 +200,16 @@ class _UserDashboardPageState extends State<UserDashboardPage>
   int _candlesLit = 0;
   bool _showAllAnnouncements = false;
 
-  // notifications
+  // notifications (read state is saved per account, see ReadStore)
   final Set<String> _readNotifs = {};
+  bool _readLoaded = false;
+
+  // messages (tickets)
+  int _unreadMsgs = 0;
+  Timer? _msgTimer;
+
+  // login guard
+  bool _leaving = false;
 
   // vacant plots (reserve)
   final GlobalKey _vacKey = GlobalKey();
@@ -221,10 +218,7 @@ class _UserDashboardPageState extends State<UserDashboardPage>
   int _vacShown = 6;
 
   // chat
-  final List<_ChatMsg> _chat = [];
-  final ValueNotifier<int> _chatTick = ValueNotifier<int>(0);
-  bool _typing = false;
-  Timer? _replyTimer;
+  late final ChatBotController _bot;
 
   // cached repository numbers
   int _statsVersion = -1;
@@ -408,11 +402,17 @@ class _UserDashboardPageState extends State<UserDashboardPage>
       duration: const Duration(milliseconds: 1800),
     )..repeat();
 
-    _chat.add(_ChatMsg(
-      'Hi $_firstName! I\'m the GraveGuard assistant. I can answer common '
-      'questions about visiting hours, leases, payments, reservations and '
-      'finding a grave. Pick a question below or type your own.',
-    ));
+    _bot = ChatBotController(contextBuilder: _botContext);
+
+    AuthSession.user.addListener(_onSession);
+    if (!AuthSession.isLoggedIn) {
+      _goToLogin(); // opened without a session: kick out
+    } else {
+      _loadMsgCount();
+      _msgTimer = Timer.periodic(
+          const Duration(seconds: 45), (_) => _loadMsgCount());
+    }
+    _loadReadState();
 
     MemorialRepository.version.addListener(_onData);
     MemorialRepository.loading.addListener(_onData);
@@ -436,8 +436,9 @@ class _UserDashboardPageState extends State<UserDashboardPage>
   void dispose() {
     MemorialRepository.version.removeListener(_onData);
     MemorialRepository.loading.removeListener(_onData);
-    _replyTimer?.cancel();
-    _chatTick.dispose();
+    AuthSession.user.removeListener(_onSession);
+    _msgTimer?.cancel();
+    _bot.dispose();
     _entrance.dispose();
     _flame.dispose();
     super.dispose();
@@ -514,8 +515,6 @@ class _UserDashboardPageState extends State<UserDashboardPage>
 
   // ---- notifications (all computed from real data) --------------------------------
   List<_Notif> get _notifs {
-    if (_isVisitor) return const [];
-
     final today = DateTime(_now.year, _now.month, _now.day);
     final urgent = <_Notif>[];
     final actions = <_Notif>[];
@@ -715,11 +714,12 @@ class _UserDashboardPageState extends State<UserDashboardPage>
     return [...urgent, ...actions, ...events, ...info];
   }
 
-  bool _isUnread(_Notif n) => !n.info && !_readNotifs.contains(n.id);
+  bool _isUnread(_Notif n) =>
+      _readLoaded && !n.info && !_readNotifs.contains(n.id);
   int get _unreadNotifs => _notifs.where(_isUnread).length;
 
   void _openNotif(_Notif n) {
-    setState(() => _readNotifs.add(n.id));
+    _markRead([n.id]);
     n.action?.call();
   }
 
@@ -747,14 +747,11 @@ class _UserDashboardPageState extends State<UserDashboardPage>
   }
 
   Future<void> _refresh() async {
+    _loadMsgCount();
     await MemorialRepository.load();
     if (!mounted) return;
     final err = MemorialRepository.error.value;
     _toast(err ?? 'You are up to date.');
-  }
-
-  void _signOut() {
-    Navigator.of(context).popUntil((r) => r.isFirst);
   }
 
   void _scrollToVacancy() {
@@ -1428,7 +1425,6 @@ class _UserDashboardPageState extends State<UserDashboardPage>
   // Notifications sheet
   // --------------------------------------------------------------------------
   void _showNotifications() {
-    if (_isVisitor) return;
     bool onlyUnread = false;
     showModalBottomSheet(
       context: context,
@@ -1460,8 +1456,7 @@ class _UserDashboardPageState extends State<UserDashboardPage>
                         onPressed: unread == 0
                             ? null
                             : () {
-                                setState(() => _readNotifs
-                                    .addAll(all.map((n) => n.id)));
+                                _markRead(all.map((n) => n.id));
                                 setSheet(() {});
                               },
                         child: const Text('Mark all read',
@@ -1512,7 +1507,7 @@ class _UserDashboardPageState extends State<UserDashboardPage>
                               n: n,
                               unread: _isUnread(n),
                               onTap: () {
-                                setState(() => _readNotifs.add(n.id));
+                                _markRead([n.id]);
                                 setSheet(() {});
                                 final a = n.action;
                                 if (a != null) {
@@ -1532,382 +1527,101 @@ class _UserDashboardPageState extends State<UserDashboardPage>
     );
   }
 
-  // --------------------------------------------------------------------------
-  // Chat (FAQ assistant)
-  // --------------------------------------------------------------------------
-  List<String> get _suggestions {
-    switch (_role) {
-      case _Role.visitor:
-        return const [
-          'Visiting hours',
-          'How do I find a grave?',
-          'Where is the cemetery?',
-          'Upcoming events',
-          'How do I create an account?',
-        ];
-      case _Role.reserve:
-        return const [
-          'Available plots',
-          'Lease fee',
-          'Payment methods',
-          'Reservation status',
-          'Required documents',
-        ];
-      case _Role.manage:
-        return const [
-          'My lease',
-          'How do I renew?',
-          'Lease fee',
-          'Payment methods',
-          'Update a record',
-        ];
-    }
+  // ---- login guard ----------------------------------------------------------
+  /// Fires when the session ends (logout button, expired token on any 401).
+  void _onSession() {
+    if (!AuthSession.isLoggedIn) _goToLogin();
   }
 
-  void _openChat() {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: AppColors.white,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
-      ),
-      builder: (_) => _ChatSheet(
-        messages: _chat,
-        tick: _chatTick,
-        isTyping: () => _typing,
-        onSend: _ask,
-        suggestions: _suggestions,
-      ),
-    );
-  }
-
-  void _openChatWith(String question) {
-    _ask(question);
-    _openChat();
-  }
-
-  void _ask(String raw) {
-    final q = raw.trim();
-    if (q.isEmpty || _typing) return;
-
-    _chat.add(_ChatMsg(q, mine: true));
-    _typing = true;
-    _chatTick.value++;
-
-    _replyTimer?.cancel();
-    _replyTimer = Timer(const Duration(milliseconds: 900), () {
+  /// Wipes the whole navigation stack, so Back can never return here.
+  void _goToLogin() {
+    if (_leaving || !mounted) return;
+    _leaving = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _chat.add(_ChatMsg(_answer(q)));
-      _chat.add(const _ChatMsg(_kStaffNote, staffNote: true));
-      _typing = false;
-      _chatTick.value++;
+      Navigator.of(context).pushAndRemoveUntil(
+        MaterialPageRoute(builder: (_) => LoginPage()), // <-- your login class
+        (route) => false,
+      );
     });
   }
 
-  String _answer(String q) {
-    final text = q.toLowerCase().replaceAll(RegExp(r"[^a-z0-9\s']"), ' ');
-    final tokens =
-        text.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
-
-    const fallback = "I couldn't find an answer to that in our FAQs. You can "
-        'ask about visiting hours, lease fees, payments, reservations, '
-        'documents or finding a grave.';
-    if (tokens.isEmpty) return fallback;
-
-    const greetings = {
-      'hi',
-      'hello',
-      'hey',
-      'good',
-      'morning',
-      'afternoon',
-      'evening',
-      'kumusta',
-    };
-    if (tokens.length <= 3 && tokens.every(greetings.contains)) {
-      return 'Hello $_firstName! What would you like to know?';
-    }
-    const thanks = {'thanks', 'thank', 'salamat'};
-    if (tokens.length <= 4 && tokens.any(thanks.contains)) {
-      return "You're welcome!";
-    }
-
-    _Faq? best;
-    var bestScore = 0;
-    for (final f in _faqs) {
-      var s = 0;
-      for (final k in f.keys) {
-        if (k.contains(' ')) {
-          if (text.contains(k)) s += 2;
-        } else if (k.length <= 3) {
-          if (tokens.contains(k)) s += 1;
-        } else if (tokens.any((t) => t.startsWith(k))) {
-          s += 1;
-        }
-      }
-      if (s > bestScore) {
-        bestScore = s;
-        best = f;
-      }
-    }
-    return best == null ? fallback : best.answer();
+  Future<void> _signOut() async {
+    // Deletes the token on the server and clears AuthSession; the listener
+    // above then sends the user to the login screen.
+    await RegistrationApi.logout();
   }
 
-  List<_Faq> get _faqs => [
-        _Faq(['password', 'forgot', 'reset'], _aPassword),
-        _Faq([
-          'register',
-          'sign up',
-          'signup',
-          'create',
-          'account',
-          'verification',
-          'verify'
-        ], _aAccount),
-        _Faq(['hour', 'open', 'close', 'closing', 'visiting', 'what time'],
-            _aHours),
-        _Faq([
-          'where is my',
-          'find',
-          'locate',
-          'search',
-          'grave',
-          'map',
-          'loved one'
-        ], _aFind),
-        _Faq([
-          'where',
-          'location',
-          'address',
-          'direction',
-          'get there',
-          'getting here',
-          'commute',
-          'lrt',
-          'jeep',
-          'cemetery'
-        ], _aLocation),
-        _Faq([
-          'contact',
-          'phone',
-          'call',
-          'number',
-          'office',
-          'reach',
-          'staff',
-          'human',
-          'agent',
-          'talk'
-        ], _aContact),
-        _Faq(['lease fee', 'fee', 'cost', 'price', 'how much', 'rate', 'amount'],
-            _aFee),
-        _Faq([
-          'payment method',
-          'method',
-          'gcash',
-          'bank',
-          'cash',
-          'check',
-          'at the office'
-        ], _aMethods),
-        _Faq(['renew', 'renewal', 'due', 'extend', 'overdue'], _aRenew),
-        _Faq(['lease', 'term', 'expire', 'expiry', 'how long', 'years'],
-            _aLease),
-        _Faq([
-          'reserve',
-          'reservation',
-          'vacant',
-          'available',
-          'plot',
-          'niche',
-          'book',
-          'slot'
-        ], _aReserve),
-        _Faq([
-          'reservation status',
-          'status',
-          'approved',
-          'approval',
-          'review',
-          'pending'
-        ], _aStatus),
-        _Faq([
-          'document',
-          'requirement',
-          'required',
-          'id',
-          'selfie',
-          'proof',
-          'relationship'
-        ], _aDocs),
-        _Faq([
-          'event',
-          'upcoming',
-          'mass',
-          'simbang',
-          'tour',
-          'candlelight',
-          'activities'
-        ], _aEvents),
-        _Faq(['candle', 'flower', 'offering'], _aCandle),
-        _Faq([
-          'update',
-          'correct',
-          'change',
-          'wrong',
-          'mistake',
-          'error',
-          'edit',
-          'record'
-        ], _aUpdate),
-      ];
+  // ---- read state -----------------------------------------------------------
+  String get _userKey => _email ?? _reference ?? _mobile ?? _userName;
 
-  // ---- FAQ answers (real values from the model / dashboard) -------------------
-  String _aHours() {
-    final now = _isOpenNow ? 'It is open right now.' : 'It is closed right now.';
-    return 'The cemetery is open daily from 6:00 AM to 8:00 PM. Gates close '
-        'promptly at closing time. $now';
+  Future<void> _loadReadState() async {
+    final ids = await ReadStore.load(_userKey);
+    if (!mounted) return;
+    setState(() {
+      _readNotifs.addAll(ids);
+      _readLoaded = true;
+    });
   }
 
-  String _aLocation() =>
-      'The cemetery is in Makati City, Metro Manila. By public transport, '
-      'take LRT-1 to Quirino, then a jeep to South Gate.';
-
-  String _aContact() =>
-      'You can call the Records Office at $_kOfficePhone, daily 6 AM – 8 PM.'
-      '${_reference == null ? '' : ' Quote your reference number $_reference.'}';
-
-  String _aFind() =>
-      'Tap "Find a grave" or "Open map" on your dashboard and search by name '
-      'or plot key (for example CL1-C2-R3). The map can guide you to the '
-      'plot.';
-
-  String _aFee() =>
-      'The standard lease fee is $_kLeaseFee per $_kLeaseYears-year term, '
-      'renewable.';
-
-  String _aMethods() =>
-      'You can pay by cash at the office, bank transfer, check or GCash / '
-      'e-wallet. Bank transfer, check and GCash need a reference number. '
-      'The Records Office records your payment.';
-
-  String _aLease() {
-    final base = 'A lease runs $_kLeaseYears years. It starts 5 days after '
-        'the date of death and can be renewed for another $_kLeaseYears-year '
-        'term each time. The standard fee is $_kLeaseFee per term.';
-    final g = _grave;
-    if (_role != _Role.manage || g == null) return base;
-
-    final parts = <String>[
-      if (_g(g, 'lease_status') != null)
-        'status ${_title(_g(g, 'lease_status')!).toLowerCase()}',
-      if (_g(g, 'lease_term_label') != null) _g(g, 'lease_term_label')!,
-      if (_niceDate(_g(g, 'lease_end_date')) != null)
-        'ends ${_niceDate(_g(g, 'lease_end_date'))}',
-      if (_g(g, 'time_left_label') != null) _g(g, 'time_left_label')!,
-    ];
-    if (parts.isEmpty) return base;
-    final who = _g(g, 'name') ?? _g(g, 'key') ?? 'record';
-    return '$base\n\nYour linked grave ($who): ${parts.join(' · ')}.';
+  void _markRead(Iterable<String> ids) {
+    final before = _readNotifs.length;
+    setState(() => _readNotifs.addAll(ids));
+    if (_readNotifs.length != before) ReadStore.save(_userKey, _readNotifs);
   }
 
-  String _aRenew() {
-    final base = 'Renewals are recorded by the Records Office. Call '
-        '$_kOfficePhone and give your reference number and plot key. The fee '
-        'is $_kLeaseFee per $_kLeaseYears-year term, and a payment made up to '
-        '90 days before a new term starts counts for that term.';
-    final g = _grave;
-    if (_role != _Role.manage || g == null) return base;
-    if (g['renewal_due'] == true) {
-      return '$base\n\nYour linked grave currently has a renewal payment due.';
-    }
-    final end = _niceDate(_g(g, 'lease_end_date'));
-    if (end == null) return base;
-    return '$base\n\nYour current lease ends $end.';
+  // ---- messages -------------------------------------------------------------
+  Future<void> _loadMsgCount() async {
+    final r = await TicketApi.list();
+    if (!mounted) return;
+    if (r.error == null) setState(() => _unreadMsgs = r.unread);
   }
 
-  String _aReserve() {
-    if (_isVisitor) {
-      return 'Visitors can open the Vacant plots page to see what is '
-          'available. To reserve one, create an account with the "reserve a '
-          'plot" purpose and a valid ID. The Records Office confirms '
-          'availability and assigns your plot.';
-    }
-    if (!MemorialRepository.hasData) {
-      return 'The vacancy numbers are still loading. Pull down on the '
-          'dashboard to refresh, or open the Vacant plots page.';
-    }
+  void _openMessages() =>
+      showMessagesSheet(context, onChanged: () => _loadMsgCount());
+
+  // ---- chat -----------------------------------------------------------------
+  String? _plotStatus(String key) {
+    final r = MemorialRepository.byKey(key);
+    if (r == null) return null;
+    if (r.isOccupied) return 'occupied';
+    if (r.isReserved) return 'reserved';
+    return 'vacant';
+  }
+
+  BotContext _botContext() {
     final s = _stats;
     final pref = _prefCluster;
-    final buf = StringBuffer(
-        '${s.vacant.length} niches are vacant across ${s.byCluster.length} '
-        'clusters.');
-    if (pref != null) {
-      buf.write(' Your preferred Cluster $pref has '
-          '${s.byCluster[pref] ?? 0}.');
-    }
-    buf.write(' See the "Available plots now" section on your dashboard. The '
-        'Records Office confirms availability and assigns your plot.');
-    return buf.toString();
+    return BotContext(
+      firstName: _firstName,
+      role: _role.name,
+      officePhone: _kOfficePhone,
+      leaseFee: _kLeaseFee,
+      leaseYears: _kLeaseYears,
+      reference: _reference,
+      isOpenNow: _isOpenNow,
+      events: [
+        for (final e in _upcoming)
+          BotEvent(e.title, '${e.month} ${e.day}, ${e.year}', e.time),
+      ],
+      notables: [for (final n in _notables) n.name],
+      hasVacancyData: MemorialRepository.hasData,
+      vacantCount: s.vacant.length,
+      totalClusters: s.clusters.length,
+      vacantClusters: s.byCluster.length,
+      preferredCluster: pref,
+      vacantInPreferred: pref == null ? 0 : (s.byCluster[pref] ?? 0),
+      grave: _role == _Role.manage ? _grave : null,
+      plotStatus: _plotStatus,
+    );
   }
 
-  String _aStatus() {
-    if (_role == _Role.reserve) {
-      return 'Your request${_reference == null ? '' : ' ($_reference)'} is '
-          'approved and your documents are verified. Next, the Records '
-          'Office confirms payment and assigns your plot.';
-    }
-    if (_role == _Role.manage) {
-      return 'Your family grave manager account is approved'
-          '${_reference == null ? '' : ' ($_reference)'}.';
-    }
-    return 'Visitor accounts are approved automatically. Reservation and '
-        'family grave accounts are reviewed by the Records Office within 1-3 '
-        'business days, and you get an email with the result.';
+  void _openChat() => showChatBotSheet(context, _bot);
+
+  void _openChatWith(String question) {
+    _bot.send(question);
+    _openChat();
   }
-
-  String _aDocs() =>
-      'You need a valid government ID and a selfie holding it. To manage a '
-      'family grave you also submit proof of relationship, such as a PSA '
-      'marriage or birth certificate, a death certificate (as informant), a '
-      'notarized affidavit of kinship, a barangay certificate, a special '
-      'power of attorney, a court order, or a lease receipt in your name.';
-
-  String _aAccount() =>
-      'On the sign-in screen tap "Create free account" and choose your '
-      'purpose: visitor, reserve a plot, or manage a family grave. Visitor '
-      'accounts are approved automatically. The other two are reviewed by '
-      'the Records Office within 1-3 business days.';
-
-  String _aEvents() {
-    final up = _upcoming.take(3).toList();
-    if (up.isEmpty) {
-      return 'There are no upcoming events scheduled right now. Check back '
-          'soon.';
-    }
-    return 'Coming up:\n${up.map((e) => '• ${e.month} ${e.day} – ${e.title} (${e.time})').join('\n')}';
-  }
-
-  String _aCandle() {
-    const bring = 'For the Candlelight Remembrance on Dec 20, 5:30 PM at the '
-        'North Grounds, please bring your own candles.';
-    final g = _grave;
-    if (_role == _Role.manage && g != null) {
-      return 'Use the "Light a candle" card on your dashboard to light a '
-          'virtual candle for ${_g(g, 'name') ?? 'your loved one'}. $bring';
-    }
-    return bring;
-  }
-
-  String _aUpdate() =>
-      'To correct a name, date or contact detail, contact the Records Office '
-      'at $_kOfficePhone with your reference number and the correct '
-      'information.';
-
-  String _aPassword() =>
-      'Password recovery is coming soon in the app. For now, call the '
-      'Records Office at $_kOfficePhone and tell them your registered email.';
 
   // --------------------------------------------------------------------------
   // Build
@@ -2002,6 +1716,10 @@ class _UserDashboardPageState extends State<UserDashboardPage>
 
   @override
   Widget build(BuildContext context) {
+    if (!AuthSession.isLoggedIn) {
+      // No session: never draw the dashboard (see _goToLogin).
+      return const Scaffold(backgroundColor: AppColors.offWhite);
+    }
     return Scaffold(
       backgroundColor: AppColors.offWhite,
       floatingActionButton: FloatingActionButton.extended(
@@ -2073,12 +1791,16 @@ class _UserDashboardPageState extends State<UserDashboardPage>
       foregroundColor: AppColors.white,
       elevation: 0,
       actions: [
-        if (!_isVisitor)
-          _BadgeIcon(
-            icon: Icons.notifications_none_rounded,
-            count: _unreadNotifs,
-            onTap: _showNotifications,
-          ),
+        _BadgeIcon(
+          icon: Icons.mail_outline_rounded,
+          count: _unreadMsgs,
+          onTap: _openMessages,
+        ),
+        _BadgeIcon(
+          icon: Icons.notifications_none_rounded,
+          count: _unreadNotifs,
+          onTap: _showNotifications,
+        ),
         IconButton(
           tooltip: 'Sign out',
           onPressed: _signOut,
@@ -3352,7 +3074,7 @@ class _UserDashboardPageState extends State<UserDashboardPage>
     );
   }
 
-  // ---- Notifications section (reserve + manage) ------------------------------------
+  // ---- Notifications section (all roles) -------------------------------------------
   Widget _buildNotifSection() {
     final list = _notifs;
     final unread = list.where(_isUnread).length;
@@ -3419,7 +3141,7 @@ class _UserDashboardPageState extends State<UserDashboardPage>
 
   // ---- Chat card (all roles) ---------------------------------------------------------
   Widget _buildChatCard() {
-    final tips = _suggestions.take(3).toList();
+    final tips = ChatBotController.suggestionsFor(_role.name).take(3).toList();
     return _section(
       'ASK A QUESTION',
       _panel(
@@ -3442,8 +3164,8 @@ class _UserDashboardPageState extends State<UserDashboardPage>
                 const Expanded(
                   child: Text(
                     'Get quick answers about hours, leases, payments and '
-                    "plots. Our staff isn't available right now, but they "
-                    "will surely answer your concern once they're available.",
+                    'plots. Not found? Type LIVE AGENT in the chat to save '
+                    'the conversation and talk to our staff.',
                     style: TextStyle(
                         color: AppColors.textDark, fontSize: 12.5, height: 1.45),
                   ),
@@ -4708,301 +4430,6 @@ class _StepRow extends StatelessWidget {
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-// ----------------------------------------------------------------------------
-// Chat sheet
-// ----------------------------------------------------------------------------
-class _ChatSheet extends StatefulWidget {
-  const _ChatSheet({
-    required this.messages,
-    required this.tick,
-    required this.isTyping,
-    required this.onSend,
-    required this.suggestions,
-  });
-
-  final List<_ChatMsg> messages;
-  final ValueNotifier<int> tick;
-  final bool Function() isTyping;
-  final void Function(String) onSend;
-  final List<String> suggestions;
-
-  @override
-  State<_ChatSheet> createState() => _ChatSheetState();
-}
-
-class _ChatSheetState extends State<_ChatSheet> {
-  final _ctrl = TextEditingController();
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  void _send() {
-    final t = _ctrl.text.trim();
-    if (t.isEmpty || widget.isTyping()) return;
-    widget.onSend(t);
-    _ctrl.clear();
-  }
-
-  Widget _bubble(BuildContext context, _ChatMsg b) {
-    final maxW = MediaQuery.of(context).size.width * 0.76;
-
-    if (b.staffNote) {
-      return Align(
-        alignment: Alignment.centerLeft,
-        child: Container(
-          margin: const EdgeInsets.symmetric(vertical: 4),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          constraints: BoxConstraints(maxWidth: maxW),
-          decoration: BoxDecoration(
-            color: const Color(0xFFE0A100).withOpacity(0.12),
-            borderRadius: BorderRadius.circular(14),
-            border:
-                Border.all(color: const Color(0xFFE0A100).withOpacity(0.35)),
-          ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Padding(
-                padding: EdgeInsets.only(top: 1),
-                child: Icon(Icons.schedule_rounded,
-                    size: 15, color: Color(0xFFB07F00)),
-              ),
-              const SizedBox(width: 8),
-              Flexible(
-                child: Text(
-                  b.text,
-                  style: const TextStyle(
-                    color: AppColors.textDark,
-                    fontSize: 12.5,
-                    height: 1.4,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    return Align(
-      alignment: b.mine ? Alignment.centerRight : Alignment.centerLeft,
-      child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 4),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        constraints: BoxConstraints(maxWidth: maxW),
-        decoration: BoxDecoration(
-          color: b.mine ? AppColors.navy : AppColors.offWhite,
-          borderRadius: BorderRadius.only(
-            topLeft: const Radius.circular(16),
-            topRight: const Radius.circular(16),
-            bottomLeft: Radius.circular(b.mine ? 16 : 4),
-            bottomRight: Radius.circular(b.mine ? 4 : 16),
-          ),
-        ),
-        child: Text(
-          b.text,
-          style: TextStyle(
-            color: b.mine ? AppColors.white : AppColors.textDark,
-            fontSize: 13.5,
-            height: 1.4,
-          ),
-        ),
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final mq = MediaQuery.of(context);
-    final bottom = mq.viewInsets.bottom;
-    final height = math.min(
-      mq.size.height * 0.85,
-      mq.size.height - bottom - mq.padding.top - 12,
-    );
-
-    return Padding(
-      padding: EdgeInsets.only(bottom: bottom),
-      child: SizedBox(
-        height: height,
-        child: ValueListenableBuilder<int>(
-          valueListenable: widget.tick,
-          builder: (context, _, __) {
-            final items = widget.messages.reversed.toList();
-            final typing = widget.isTyping();
-
-            return Column(
-              children: [
-                const SizedBox(height: 12),
-                Container(
-                  width: 40,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: AppColors.navy.withOpacity(0.2),
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 14, 8, 10),
-                  child: Row(
-                    children: [
-                      const CircleAvatar(
-                        radius: 20,
-                        backgroundColor: AppColors.navy,
-                        child: Icon(Icons.support_agent_outlined,
-                            color: AppColors.white, size: 21),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text('GraveGuard Assistant',
-                                style: TextStyle(
-                                    color: AppColors.navy,
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.w900)),
-                            const SizedBox(height: 2),
-                            Row(
-                              children: [
-                                Container(
-                                  width: 7,
-                                  height: 7,
-                                  decoration: const BoxDecoration(
-                                    color: Color(0xFFE0A100),
-                                    shape: BoxShape.circle,
-                                  ),
-                                ),
-                                const SizedBox(width: 6),
-                                const Expanded(
-                                  child: Text('FAQ answers · Staff offline',
-                                      style: TextStyle(
-                                          color: AppColors.textMuted,
-                                          fontSize: 11.5)),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                      IconButton(
-                        onPressed: () => Navigator.of(context).pop(),
-                        icon: const Icon(Icons.close, color: AppColors.navy),
-                      ),
-                    ],
-                  ),
-                ),
-                Divider(height: 1, color: AppColors.navy.withOpacity(0.08)),
-                Expanded(
-                  child: ListView.builder(
-                    reverse: true,
-                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-                    itemCount: items.length + (typing ? 1 : 0),
-                    itemBuilder: (_, i) {
-                      if (typing && i == 0) {
-                        return Align(
-                          alignment: Alignment.centerLeft,
-                          child: Container(
-                            margin: const EdgeInsets.symmetric(vertical: 4),
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 14, vertical: 10),
-                            decoration: const BoxDecoration(
-                              color: AppColors.offWhite,
-                              borderRadius: BorderRadius.only(
-                                topLeft: Radius.circular(16),
-                                topRight: Radius.circular(16),
-                                bottomLeft: Radius.circular(4),
-                                bottomRight: Radius.circular(16),
-                              ),
-                            ),
-                            child: const Text('Typing…',
-                                style: TextStyle(
-                                    color: AppColors.textMuted,
-                                    fontSize: 12.5,
-                                    fontStyle: FontStyle.italic)),
-                          ),
-                        );
-                      }
-                      final idx = typing ? i - 1 : i;
-                      return _bubble(context, items[idx]);
-                    },
-                  ),
-                ),
-                SizedBox(
-                  height: 40,
-                  child: ListView.separated(
-                    scrollDirection: Axis.horizontal,
-                    physics: const BouncingScrollPhysics(),
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    itemCount: widget.suggestions.length,
-                    separatorBuilder: (_, __) => const SizedBox(width: 8),
-                    itemBuilder: (_, i) => Center(
-                      child: _FilterPill(
-                        label: widget.suggestions[i],
-                        selected: false,
-                        onTap: () {
-                          if (!widget.isTyping()) {
-                            widget.onSend(widget.suggestions[i]);
-                          }
-                        },
-                      ),
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 16),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _ctrl,
-                          textInputAction: TextInputAction.send,
-                          onSubmitted: (_) => _send(),
-                          decoration: InputDecoration(
-                            hintText: 'Ask a question',
-                            hintStyle: const TextStyle(
-                                color: AppColors.textMuted, fontSize: 13.5),
-                            filled: true,
-                            fillColor: AppColors.offWhite,
-                            contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 16, vertical: 12),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(24),
-                              borderSide: BorderSide.none,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Material(
-                        color: AppColors.accentRed,
-                        shape: const CircleBorder(),
-                        child: InkWell(
-                          customBorder: const CircleBorder(),
-                          onTap: _send,
-                          child: const Padding(
-                            padding: EdgeInsets.all(12),
-                            child: Icon(Icons.send_rounded,
-                                color: AppColors.white, size: 20),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            );
-          },
-        ),
       ),
     );
   }
